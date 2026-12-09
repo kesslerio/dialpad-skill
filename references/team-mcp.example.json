@@ -13,11 +13,33 @@
   "alerts": {
     "store": "~/.config/dialpad/team-alerts.json",
     "dedupe_db": "~/.config/dialpad/team-alerts.dedupe.db",
-    "allowed_url_hosts": ["hooks.example.com"],
+    "allowed_url_hosts": [
+      "hooks.example.com"
+    ],
     "callers": {
-      "team-scott": {"shared_lines": ["office"]},
-      "team-lilla": {"shared_lines": []},
-      "team-alexandre": {"shared_lines": []}
+      "team-scott": {
+        "shared_lines": [
+          "office"
+        ]
+      },
+      "team-lilla": {
+        "shared_lines": []
+      },
+      "team-alexandre": {
+        "shared_lines": []
+      }
+    }
+  },
+  "powerdialer": {
+    "callers": {
+      "team-juan": {
+        "call_centers": [
+          "4720379212242944"
+        ],
+        "caller_ids": [
+          "+15612880743"
+        ]
+      }
     }
   }
 }

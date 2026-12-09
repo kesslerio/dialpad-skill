@@ -65,6 +65,8 @@ import sms_approval
 import sms_sqlite
 import team_alerts
 import team_calls
+import team_powerdialer
+from dial_list_scrub import ScrubError
 
 CONFIG_ENV = "DIALPAD_TEAM_MCP_CONFIG"
 BIND_ENV = "DIALPAD_TEAM_MCP_BIND"
@@ -74,7 +76,7 @@ SMS_DB_ENV = "DIALPAD_SMS_DB"
 
 DEFAULT_BIND = "127.0.0.1"
 DEFAULT_PORT = 18890
-MAX_BODY_BYTES = 32 * 1024
+MAX_BODY_BYTES = 1024 * 1024
 MAX_MESSAGE_CHARS = send_api_server.MAX_MESSAGE_CHARS
 MAX_KEY_CHARS = team_alerts.MAX_KEY_CHARS
 PREVIEW_CHARS = 120
@@ -253,6 +255,10 @@ def validate_mcp_config(raw: Any) -> dict[str, Any]:
     if alerts is not None and not isinstance(alerts, dict):
         raise TeamMcpConfigError("team MCP config: 'alerts' must be an object")
     config["alerts"] = alerts
+    try:
+        config["powerdialer"] = team_powerdialer.validate_config(raw.get("powerdialer"))
+    except ValueError as exc:
+        raise TeamMcpConfigError(str(exc)) from exc
     return config
 
 
@@ -562,6 +568,29 @@ def _tool(name: str):
         return func
 
     return register
+
+
+TOOL_DEFINITIONS.extend(team_powerdialer.TOOL_DEFINITIONS)
+
+
+def _register_powerdialer_tools():
+    for definition in team_powerdialer.TOOL_DEFINITIONS:
+        name = definition["name"]
+        schema = definition["inputSchema"]
+
+        @_tool(name)
+        def handle(server, caller, args, _name=name, _schema=schema):
+            try:
+                server.powerdialer.scope(caller)
+                _check_args(args, allowed=set(_schema["properties"]), required=set(_schema["required"]))
+                return server.powerdialer.execute(_name, caller, args)
+            except team_calls.CallApiError as exc:
+                raise ToolError(exc.reason, str(exc), retryable=exc.retryable) from exc
+            except (team_powerdialer.PowerDialerError, ScrubError) as exc:
+                raise ToolError(exc.code, str(exc), retryable=getattr(exc, "retryable", False)) from exc
+
+
+_register_powerdialer_tools()
 
 
 def _check_args(args: Any, *, allowed: set[str], required: set[str]) -> dict[str, Any]:
@@ -1270,7 +1299,10 @@ class TeamMcpRequestHandler(BaseHTTPRequestHandler):
         if method == "ping":
             return {}
         if method == "tools/list":
-            return {"tools": TOOL_DEFINITIONS}
+            pd_config = (self.server.mcp_config() or {}).get("powerdialer") or {}
+            pd_allowed = caller in pd_config.get("callers", {})
+            return {"tools": [definition for definition in TOOL_DEFINITIONS
+                              if pd_allowed or not definition["name"].startswith("pd_")]}
         if method == "tools/call":
             if not isinstance(params, dict):
                 raise _RpcError(RPC_INVALID_PARAMS, "tools/call params must be an object")
@@ -1327,6 +1359,7 @@ class TeamMcpServer(ThreadingHTTPServer):
         send_runner: Any = None,
         jwks_fetcher: Any = None,
         dialpad_client: Any = None,
+        powerdialer_client: Any = None,
     ) -> None:
         self.environ = os.environ if environ is None else environ
         self.send_runner = send_runner or send_api_server.default_send_runner
@@ -1363,6 +1396,7 @@ class TeamMcpServer(ThreadingHTTPServer):
             raise TeamMcpConfigError(f"{TOKENS_ENV} is not set")
         raw_db = (self.environ.get(SMS_DB_ENV) or "").strip()
         self.db_path = Path(raw_db).expanduser() if raw_db else sms_sqlite.resolve_db_path()
+        self.powerdialer = team_powerdialer.PowerDialerTools(self, client=powerdialer_client)
         self._jwks_fetcher = jwks_fetcher
         self._jwks_caches: dict[str, _JwksCache] = {}
         self._jwks_lock = threading.Lock()
@@ -1497,6 +1531,7 @@ def create_server(
     send_runner: Any = None,
     jwks_fetcher: Any = None,
     dialpad_client: Any = None,
+    powerdialer_client: Any = None,
     env: Mapping[str, str] | None = None,
 ) -> TeamMcpServer:
     environ = os.environ if env is None else env
@@ -1514,6 +1549,7 @@ def create_server(
         send_runner=send_runner,
         jwks_fetcher=jwks_fetcher,
         dialpad_client=dialpad_client,
+        powerdialer_client=powerdialer_client,
     )
 
 

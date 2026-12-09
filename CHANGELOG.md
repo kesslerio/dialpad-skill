@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-09
+
+- feat(powerdialer): add caller-scoped campaign creation, status, scrubbed lead upload, pause/stop, and separately human-confirmed launch to the team MCP connector. Restrict API methods/actions, require timegates and an end date within 14 days, and use expiring caller-bound scrub receipts and single-use HMAC launch tokens.
+- feat(scrub): filter dial lists against Dialer DNC, company SMS opt-outs, local STOP history, optional future logger DNC events, ActiveCampaign status and Attio stage, failing closed on unavailable sources. Return masked phones with opaque references; no Stream B logger or live API changes.
+
 ## 2026-11-18
 
 - fix(retry): add `scripts/http_retry.py`, a shared stdlib bounded full-jitter backoff helper (default 3 attempts, 0.5 s base, 8 s cap, ~20 s budget; `DIALPAD_HTTP_RETRIES`/`DIALPAD_HTTP_RETRY_MAX_SLEEP` overrides; honors `Retry-After` seconds and HTTP-dates; injectable sleep/randomness) plus the send SAFE-RETRY classifier: `sms send` is not idempotent, so it retries only HTTP 429 and provable connect-stage failures (DNS, refused, connect timeout); read timeouts, mid-flight resets, and 5xx map to the new `send_outcome_unknown` error code ("check the thread before resending"), while other 4xx are permanent. The same rule covers every non-idempotent generated command — anything carrying `--data` or a write verb (`call.call`, `*create`, `*update`, `*delete`) — with non-SMS commands reporting "request outcome unknown; verify before repeating"; `*list`/`*get` reads retry any transient failure. `bin/_dialpad_compat.py` applies the classification inside `run_generated_json` and carries `error.retry_after_seconds` in envelopes; `scripts/send_sms.py` direct fallback implements the same rule for urllib.

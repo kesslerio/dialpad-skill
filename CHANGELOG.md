@@ -2,6 +2,11 @@
 
 ## 2026-12-09
 
+- feat(crm): add an opt-in call/SMS → Attio logger with a local outbox, permanent per-step write claims, scoped person notes and open-deal outreach updates, delayed call enrichment, dry-run JSONL, local DNC capture for dial-list scrubbing, backfill, and uninstalled systemd user timer examples. Enrichment webhook states bypass missed-call alerts and replies.
+
+
+## 2026-12-09
+
 - feat(powerdialer): add caller-scoped campaign creation, status, scrubbed lead upload, pause/stop, and separately human-confirmed launch to the team MCP connector. Restrict API methods/actions, require timegates and an end date within 14 days, and use expiring caller-bound scrub receipts and single-use HMAC launch tokens.
 - feat(scrub): filter dial lists against Dialer DNC, company SMS opt-outs, local STOP history, optional future logger DNC events, ActiveCampaign status and Attio stage, failing closed on unavailable sources. Return masked phones with opaque references; no Stream B logger or live API changes.
 

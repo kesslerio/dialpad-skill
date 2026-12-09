@@ -95,7 +95,7 @@ class PowerDialerClient:
             offset += len(items)
             yield from items
             if cursor is None or cursor == '':
-                if len(items) < limit:
+                if (isinstance(result, dict) and 'cursor' in result) or len(items) < limit:
                     return
                 params.pop('cursor', None)
                 params['offset'] = offset

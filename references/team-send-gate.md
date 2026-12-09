@@ -394,7 +394,8 @@ Workflow:
    It also checks company SMS opt-outs using **existing** `DIALPAD_API_KEY` and
    `DIALPAD_COMPANY_ID`, inbound STOP history from `DIALPAD_SMS_DB` plus persisted
    `sms_approval_opt_outs` in `DIALPAD_SMS_APPROVAL_DB` and emergency opt-out
-   markers (all read-only), optional logged DNC, ActiveCampaign status, and Attio stage, in that order. No Attio
+   markers (all read-only), mandatory, fail-closed logged DNC, ActiveCampaign
+   status, and Attio stage, in that order. No Attio
    `do_not_call` field is used. Unmapped area codes, including NANP destinations
    outside US/Canada and non-geographic codes, are refused conservatively.
    Each failed source drops otherwise surviving rows as `dnc_check_failed`;

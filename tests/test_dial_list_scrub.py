@@ -29,7 +29,6 @@ def test_duplicate_and_normalization(workflow):
     result = call(workflow, 'pd_preview_list', {'rows': [row('(415) 555-0123'), row(PHONE)]})
     assert len(result['kept']) == 1 and result['dropped'] == {'duplicate_phone': 1}
     assert result['kept'][0]['phone_e164'] == '***0123'
-    assert result['sources_skipped'] == []
     assert PHONE not in json.dumps(result)
 
 
@@ -260,7 +259,6 @@ def test_unset_logger_db_uses_shared_default_fail_closed(workflow, monkeypatch, 
     elif mode == 'corrupt':
         path.write_text('not sqlite')
     result = preview(workflow)
-    assert result['sources_skipped'] == []
     assert result['dropped'] == ({} if mode == 'initialized' else {'dnc_check_failed': 1})
     assert len(result['kept']) == int(mode == 'initialized')
 
@@ -288,13 +286,38 @@ def test_dnc_bare_arrays_page_past_100(workflow):
 @pytest.mark.parametrize('response', [{'data': []}, {'items': [], 'next': 'page2'}, {'items': [], 'cursor': True}, {'items': [], 'cursor': 'repeat'}])
 def test_list_unexpected_shapes_and_unfollowable_hints_fail_closed(workflow, response):
     workflow[1].statuses['GET', '/phone'] = (200, json.dumps(response).encode())
-    assert preview(workflow)['dropped'] == {'dnc_check_failed': 1}
+    with pytest.raises(mcp.ToolError) as error:
+        preview(workflow)
+    assert error.value.code == 'dnc_source_unavailable'
+    assert not workflow[0].powerdialer.scrubs
 
 
 def test_full_envelope_without_cursor_continues_by_offset():
     from powerdialer_client import PowerDialerClient
     from unittest.mock import Mock
     client = PowerDialerClient(environ={})
-    client.request = Mock(side_effect=[{'items': [{'id': n} for n in range(100)], 'cursor': None}, {'items': [{'id': 100}]}])
+    client.request = Mock(side_effect=[{'items': [{'id': n} for n in range(100)]}, {'items': [{'id': 100}]}])
     assert len(list(client.pages('/phone', query={'limit': 100}))) == 101
     assert client.request.call_args.kwargs['query']['offset'] == 100
+
+
+@pytest.mark.parametrize('cursor', [None, ''])
+def test_full_cursor_page_with_terminal_cursor_stops(cursor):
+    from unittest.mock import Mock
+    from powerdialer_client import PowerDialerClient
+    client = PowerDialerClient(environ={})
+    client.request = Mock(side_effect=[{'items': [{'id': n} for n in range(100)], 'cursor': cursor},
+                                       AssertionError('terminal cursor must not request offset page')])
+    assert len(list(client.pages('/phone', query={'limit': 100, 'offset': 0}))) == 100
+    assert client.request.call_count == 1
+
+
+def test_invalid_dnc_pagination_refuses_preview_without_receipt(workflow):
+    from unittest.mock import Mock
+    from team_calls import CallApiError
+    workflow[0].powerdialer.client.pages = Mock(side_effect=CallApiError(
+        'invalid_pagination', 'Power Dialer pagination incomplete'))
+    with pytest.raises(mcp.ToolError) as error:
+        preview(workflow)
+    assert error.value.code == 'dnc_source_unavailable'
+    assert not workflow[0].powerdialer.scrubs

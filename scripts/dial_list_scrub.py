@@ -122,12 +122,8 @@ class DialListScrubber:
                     raise ValueError('invalid DNC entry')
                 dnc.add(phone)
         except Exception as exc:
-            if isinstance(exc, CallApiError) and exc.reason == 'invalid_pagination':
-                dnc = None
-            else:
-                raise ScrubError('dnc_source_unavailable', 'Dialer company DNC table unavailable') from exc
+            raise ScrubError('dnc_source_unavailable', 'Dialer company DNC table unavailable') from exc
         sources = []
-        skipped = []
         loaders = [self.sms_source, self.stop_source]
         loaders.append(lambda: self.logged_source(db_path(self.environ)))
         for load in loaders:
@@ -146,9 +142,7 @@ class DialListScrubber:
                     reason = 'duplicate_phone'
                 seen.add(phone)
             if not reason:
-                if dnc is None:
-                    reason = 'dnc_check_failed'
-                elif phone in dnc:
+                if phone in dnc:
                     reason = 'dialer_dnc'
                 else:
                     try:
@@ -186,4 +180,4 @@ class DialListScrubber:
             else:
                 kept.append({'first_name': row['first_name'], 'last_name': row['last_name'],
                              'phone_e164': phone, 'external_id': row['attio_record_id']})
-        return {'kept': kept, 'dropped': dict(dropped), 'sources_skipped': skipped}
+        return {'kept': kept, 'dropped': dict(dropped)}

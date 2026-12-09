@@ -10,8 +10,9 @@ The webhook stores observations in a local SQLite outbox after acknowledging the
 provider. Intake performs no network I/O. Sparse call events merge by call id;
 SMS uses the provider message id. Enrichment arriving before identity is stored
 as pending with no worker eligibility; identity later unlocks processing. Intake
-prunes identity-less pending rows older than 24 hours. DNC markers survive until
-the number is known, then enter `dnc_events` immediately. The worker waits for a hangup observation and
+prunes identity-less pending rows older than 24 hours. DNC markers without a
+number survive for seven days; known numbers enter `dnc_events` before cleanup.
+Incoming events merge before orphan cleanup. The worker waits for a hangup observation and
 three minutes before fetching the call, AI recap, transcript, and recording links
 through the existing GET-only call client. Missing recap/transcript is retried
 every two minutes until 30 minutes after hangup; then the note is written and the

@@ -86,7 +86,7 @@ def identity(data, kind, scope=None):
     return line, external, direction
 
 
-def record_dnc(db, number, data, provider_id, now, source='dialpad', *, commit=True):
+def has_dnc(data):
     evidence = []
 
     def collect(value):
@@ -101,7 +101,11 @@ def record_dnc(db, number, data, provider_id, now, source='dialpad', *, commit=T
                 collect(child)
 
     collect(data)
-    if number and (data.get('_dnc_disposition') or DNC.search(json.dumps(evidence))):
+    return bool(data.get('_dnc_disposition') or DNC.search(json.dumps(evidence)))
+
+
+def record_dnc(db, number, data, provider_id, now, source='dialpad', *, commit=True):
+    if number and has_dnc(data):
         db.execute('INSERT OR REPLACE INTO dnc_events VALUES (?,?,?,?)', (number, source, provider_id, now))
         if commit:
             db.commit()
@@ -120,7 +124,6 @@ def enqueue(kind, data, *, environ=None, now=None):
     with closing(connect(env)) as db:
         # The read/merge/upsert is one transaction across concurrent webhook threads.
         db.execute('BEGIN IMMEDIATE')
-        db.execute("DELETE FROM outbox WHERE status='pending' AND next_attempt_at IS NULL AND first_seen_at < ?", (now - 86400,))
         old = db.execute('SELECT * FROM outbox WHERE kind=? AND provider_id=?', (kind, provider_id)).fetchone()
         merged = json.loads(old['payload']) if old else {}
         at = event_time(data, now)
@@ -158,6 +161,19 @@ def enqueue(kind, data, *, environ=None, now=None):
             raw_line, _, _ = identity(merged, kind)
             if not eligible and raw_line and external and direction in {'inbound', 'outbound'}:
                 db.execute("UPDATE outbox SET status='skipped',reason='line_not_eligible' WHERE kind=? AND provider_id=? AND status='pending'", (kind, provider_id))
+            # Merge the current identity before expiring sparse events. Persist
+            # known DNC numbers before deletion; unknown ones get seven days.
+            stale = db.execute("SELECT * FROM outbox WHERE status='pending' AND next_attempt_at IS NULL AND first_seen_at < ?", (now - 86400,)).fetchall()
+            for candidate in stale:
+                payload = json.loads(candidate['payload'])
+                if has_dnc(payload):
+                    _, number, _ = identity(payload, candidate['kind'])
+                    if number:
+                        record_dnc(db, number, payload, candidate['provider_id'], now, commit=False)
+                    elif candidate['first_seen_at'] >= now - 7 * 86400:
+                        continue
+                db.execute('DELETE FROM outbox WHERE kind=? AND provider_id=?',
+                           (candidate['kind'], candidate['provider_id']))
     return True
 
 

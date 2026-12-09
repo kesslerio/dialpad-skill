@@ -507,3 +507,32 @@ def test_campaign_wrong_phone_uses_exact_phone_person(env, monkeypatch):
     person = crm.attio.create_person_note.call_args.args[0]
     assert person['id']['record_id'] == 'person1'
     assert row(env)['status'] == 'done'
+
+
+def test_expired_sparse_dnc_merges_identity_before_cleanup(env):
+    from dial_list_scrub import load_logged_dnc
+    crm.enqueue('call', {'call_id': 'c1', 'state': 'dispositions',
+                        'call_dispositions': ['call:dnc']}, environ=env, now=NOW)
+    crm.enqueue('call', call(), environ=env, now=NOW + 86401)
+    assert json.loads(row(env)['payload'])['call_dispositions'] == ['call:dnc']
+    assert load_logged_dnc(env['DIALPAD_CRM_LOGGER_DB']) == {'4155550111'}
+
+
+@pytest.mark.parametrize('known_number', [False, True])
+def test_orphan_dnc_cleanup_preserves_evidence(env, known_number):
+    from dial_list_scrub import load_logged_dnc
+    sparse = {'call_id': 'c1', 'state': 'dispositions', 'call_dispositions': ['call:dnc']}
+    if known_number:
+        sparse['external_number'] = EXTERNAL
+    crm.enqueue('call', sparse, environ=env, now=NOW)
+    # Simulate evidence that has not yet reached the durable DNC table.
+    with crm.connect(env) as db:
+        db.execute('DELETE FROM dnc_events')
+    crm.enqueue('call', {'call_id': 'new', 'state': 'dispositions'}, environ=env, now=NOW + 86401)
+    with crm.connect(env) as db:
+        retained = db.execute("SELECT 1 FROM outbox WHERE provider_id='c1'").fetchone()
+    assert bool(retained) == (not known_number)
+    assert load_logged_dnc(env['DIALPAD_CRM_LOGGER_DB']) == ({'4155550111'} if known_number else set())
+    crm.enqueue('call', {'call_id': 'later', 'state': 'dispositions'}, environ=env, now=NOW + 7 * 86400 + 1)
+    with crm.connect(env) as db:
+        assert not db.execute("SELECT 1 FROM outbox WHERE provider_id='c1'").fetchone()

@@ -261,7 +261,7 @@ def person_record_id(person):
     return None
 
 
-def create_person_note(person, content, *, title="Inbound SMS"):
+def create_person_note(person, content, *, title="Inbound SMS", full_content=False):
     """POST a plaintext note onto a person record's timeline. Returns the note id, or None.
 
     Fail-closed like every helper here: raises ``AttioError`` on transport/API
@@ -282,7 +282,7 @@ def create_person_note(person, content, *, title="Inbound SMS"):
     record_id = person_record_id(person)
     if not record_id:
         return None
-    text = _clean((content or "").strip()[:160])
+    text = (content or "").strip() if full_content else _clean((content or "").strip()[:160])
     if not text:
         return None
     # Attio's create-note REQUEST uses `format` + `content` (verified against the live
@@ -319,6 +319,24 @@ def deal_for_person(person):
         if deal:
             return deal
     return None
+
+
+def open_deal_for_person(person):
+    """Most recently updated linked deal whose stage is not Won/Lost."""
+    candidates = []
+    for ref in ((person or {}).get("values") or {}).get("associated_deals") or []:
+        if not isinstance(ref, dict) or not ref.get("target_record_id"):
+            continue
+        # Use _request directly: a failed read must not look like 'no deal'.
+        deal = _request("GET", "/objects/deals/records/" + ref["target_record_id"]).get("data")
+        if deal and (_status_title(deal.get("values") or {}) or "").lower() not in {"won", "lost", "closed won", "closed lost"}:
+            candidates.append(deal)
+    return max(candidates, key=lambda d: str(d.get("updated_at") or d.get("created_at") or ""), default=None)
+
+
+def update_deal_values(deal_id, values):
+    """Update only the supplied attributes, through the shared Attio transport."""
+    return _request("PATCH", "/objects/deals/records/" + deal_id, {"data": {"values": values}})
 
 
 def _company_name(deal_values):

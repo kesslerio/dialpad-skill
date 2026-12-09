@@ -1,0 +1,9 @@
+[Unit]
+Description=Drain Dialpad call and SMS CRM outbox
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/dialpad-skill
+EnvironmentFile=%h/.config/dialpad/crm-logger.env
+ExecStart=/usr/bin/python3 %h/dialpad-skill/scripts/crm_logger.py drain --limit 50
+UMask=0077

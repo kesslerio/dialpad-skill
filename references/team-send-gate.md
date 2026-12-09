@@ -371,3 +371,88 @@ be sent by that teammate's own `team-*` caller.
       `http://127.0.0.1:18890` on the existing team tunnel and create a
       separate Access app with Managed OAuth (Rippling IdP) — the origin
       still verifies the JWT itself (Cloudflare account owner).
+
+### Power Dialer connector (Stream A)
+
+The optional `powerdialer.callers` section in `team-mcp.example.json` grants each
+caller explicit `call_centers` (string target IDs) and `caller_ids` (E.164 outbound identities, including toll-free). Callers without a grant cannot discover or invoke any `pd_*` tool.
+Campaign reads and operations recheck both grants on each request, including
+when configuration changes. Shared-list campaigns are refused: their effective
+list can be shared outside the campaign scope. Requests remain capped at 1 MiB
+to accommodate the advertised 500-row previews and 200-lead batches. These grants are separate from SMS line grants.
+
+Runtime injects `DIALPAD_POWERDIALER_API_KEY` (a separate key with Power Dialer
+scope) and `DIALPAD_POWERDIALER_CONFIRM_SECRET` (a strong random HMAC secret).
+The connector does not retrieve secrets from 1Password. Missing keys fail closed;
+provider errors never include keys, lead payloads, or raw error bodies.
+
+Workflow:
+
+1. `pd_preview_list(rows)` accepts at most 500 rows. It normalizes US/Canada
+   numbers, keeps the first occurrence, and checks the company Dialer DNC table
+   once with cursor paging, then per-number records on misses (404 is clean).
+   It also checks company SMS opt-outs using **existing** `DIALPAD_API_KEY` and
+   `DIALPAD_COMPANY_ID`, inbound STOP history from `DIALPAD_SMS_DB` plus persisted
+   `sms_approval_opt_outs` in `DIALPAD_SMS_APPROVAL_DB` and emergency opt-out
+   markers (all read-only), mandatory, fail-closed logged DNC, ActiveCampaign
+   status, and Attio stage, in that order. No Attio
+   `do_not_call` field is used. Unmapped area codes, including NANP destinations
+   outside US/Canada and non-geographic codes, are refused conservatively.
+   Each failed source drops otherwise surviving rows as `dnc_check_failed`;
+   failure to load the company Dialer DNC table refuses the entire preview as
+   `dnc_source_unavailable`. No partial success receipt is issued on that error.
+2. `pd_create_campaign(name, call_center_id, caller_id, end_date, strategy)`
+   creates a pending campaign with `set_timegate=true`, `auto_create=true`, and
+   an explicit timezone-bearing ISO end date in the next 14 days. Default
+   strategy is `progressive`. Creation never sends a launch action.
+3. `pd_add_leads(campaign_id, scrub_id, leads)` accepts at most 200 leads and
+   requires a preview from the same caller within 30 minutes. Pass preview's
+   `kept` rows unchanged: each carries a masked `phone_e164` and opaque
+   `lead_ref`; the server resolves the full phone internally. Alternatively,
+   callers already holding full E.164 may submit the normal lead fields, but
+   the phone must still belong to that scrub's kept set. Preview responses never
+   expose full phones. Lead upserts run sequentially with pacing, then attach
+   returned IDs with `PATCH list/{id}`. Created/updated counts compare against
+   a pre-upload snapshot of existing primary phones; concurrent external writers
+   may make that distinction approximate. Upload and launch for the same campaign are serialized in
+   this process; another campaign can still pause/stop during an upload. This
+   serialization does not extend to external Dialpad clients.
+4. `pd_get_campaign(campaign_id)` returns the current list count, state, caller
+   ID, end date, timegate information, and a 15-minute signed confirmation.
+   **Show the summary and ask the human to explicitly say to launch.**
+   Only that separate yes permits `pd_launch_campaign(campaign_id, confirmation)`.
+   Creating a campaign or supplying leads does not authorize launch. The token
+   binds caller, campaign, current list count, issue time, process instance, and nonce. It is
+   single-use in this process and consumed before the request, including an
+   ambiguous provider failure. Only pending/paused campaigns can launch.
+   `pd_pause_campaign` and `pd_stop_campaign` remain separately callable.
+
+Scrubs and used-token records are in memory, expire automatically, and are lost
+on restart. Run a single connector process. A restart invalidates scrub receipts and launch confirmations; tokens also bind
+the process instance so clearing used-token memory cannot revive an old token. Assistants must
+still obtain a new summary and human yes after a restart or uncertain result.
+The token establishes request freshness; it cannot verify that an assistant
+actually asked the human. The tool description enforces that assistant contract.
+
+The saved campaign schema exposes `num_items`, `num_pending`, and
+`date_scheduled_end`, but no timegate settings. `pd_get_campaign` reports those
+settings as unavailable rather than claiming to verify them; defaults are always
+requested on creation. Launch counts use `GET list/{lead_list_id}.num_rows`
+(the list field observed in the Dec 9 read-only verification), rather than the
+campaign's potentially unmaterialized `num_items`. The saved list/lead endpoints
+show array responses; the client also accepts `{items, cursor}` pages. Actual
+pagination envelopes and list-count semantics should be confirmed before rollout.
+List reads accept only arrays or `{items, cursor}`; unknown shapes and invalid or
+repeated cursors fail closed. Full pages continue with `limit`/`offset`, following
+`cursor` when supplied. The DNC table uses `limit=100` and continues until a short
+page with no cursor; incomplete pagination drops rows as `dnc_check_failed`.
+The connector uses the service key and configured grants, independent of whether
+the dialing user is a call-center admin. Juan is currently an admin of call center
+4720379212242944 and can create campaigns in the Dialer UI.
+
+Stream B's local DNC source is mandatory: `DIALPAD_CRM_LOGGER_DB` defaults to
+`~/niemand/logs/crm_logger.db`, table
+`dnc_events(e164 TEXT PRIMARY KEY, source TEXT, call_id TEXT, seen_at TEXT)`.
+Run `python3 scripts/crm_logger.py init` before the first scrub. Missing files,
+missing tables, and read errors fail closed as `dnc_check_failed`; the source is
+never silently skipped. See [crm-logger.md](crm-logger.md).

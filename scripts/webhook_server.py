@@ -68,6 +68,7 @@ sys.path.insert(0, str(skill_dir))
 # Import existing SQLite storage handler
 from webhook_sqlite import classify_sms_webhook_event, handle_sms_webhook
 import draft_model
+import crm_logger
 try:
     from sms_sqlite import init_db as init_sms_history_db
 except Exception:
@@ -6180,6 +6181,10 @@ class DialpadWebhookHandler(BaseHTTPRequestHandler):
             # the inbound still gets its side effects exactly once instead of being
             # silently suppressed by the retry's duplicate short-circuit.
             print("⚠️  ACK write failed (client disconnect); processing inbound anyway")
+        try:
+            crm_logger.enqueue("sms", data)
+        except Exception:
+            log_line("CRM SMS enqueue unavailable")
         if ops_wake is not None and notification_type in {"sms", "blank_sms"}:
             # Non-blocking, self-deduping, never raises.
             ops_wake.notify_sms_event(data)
@@ -6561,6 +6566,20 @@ class DialpadWebhookHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 print(f"⚠️  Failed to store call record in calls.db: {e}")
 
+        def enqueue_crm_call():
+            try:
+                crm_logger.enqueue("call", data)
+            except Exception:
+                log_line("CRM call enqueue unavailable")
+
+        call_event_state = str(data.get("state") or data.get("call_state") or "").lower()
+        if crm_logger.is_enrichment_state(call_event_state):
+            try:
+                self._ack_webhook_200(stored=True)
+            finally:
+                enqueue_crm_call()
+            return
+
         if ops_wake is not None:
             # Covers inbound answered, missed, and voicemail calls. Runs before
             # the missed-call branch so every state event is seen; the module
@@ -6629,12 +6648,14 @@ class DialpadWebhookHandler(BaseHTTPRequestHandler):
                     "processing": "duplicate",
                 }
                 self.wfile.write(json.dumps(response).encode())
+                enqueue_crm_call()
                 return
 
             try:
                 self._ack_webhook_200(stored=True, duplicate=False)
             except Exception:  # noqa: BLE001 - process once even if the client disconnected mid-ACK.
                 print("⚠️  Missed-call ACK write failed (client disconnect); processing anyway")
+            enqueue_crm_call()
 
             if (
                 resolved.get("caller_resolution_path") == "unresolved"
@@ -6893,6 +6914,7 @@ class DialpadWebhookHandler(BaseHTTPRequestHandler):
             "telegram_sent": telegram_sent if should_notify else None
         }
         self.wfile.write(json.dumps(response).encode())
+        enqueue_crm_call()
 
     def handle_draft_callback(self):
         """Handle /internal/draft-callback — agent draft callback (merged-flow).

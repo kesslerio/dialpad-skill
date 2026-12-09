@@ -162,7 +162,8 @@ def enqueue(kind, data, *, environ=None, now=None):
             if not eligible and raw_line and external and direction in {'inbound', 'outbound'}:
                 db.execute("UPDATE outbox SET status='skipped',reason='line_not_eligible' WHERE kind=? AND provider_id=? AND status='pending'", (kind, provider_id))
             # Merge the current identity before expiring sparse events. Persist
-            # known DNC numbers before deletion; unknown ones get seven days.
+            # known DNC numbers before deletion; retain numberless DNC evidence
+            # until identity arrives, without pruning it.
             stale = db.execute("SELECT * FROM outbox WHERE status='pending' AND next_attempt_at IS NULL AND first_seen_at < ?", (now - 86400,)).fetchall()
             for candidate in stale:
                 payload = json.loads(candidate['payload'])
@@ -170,7 +171,7 @@ def enqueue(kind, data, *, environ=None, now=None):
                     _, number, _ = identity(payload, candidate['kind'])
                     if number:
                         record_dnc(db, number, payload, candidate['provider_id'], now, commit=False)
-                    elif candidate['first_seen_at'] >= now - 7 * 86400:
+                    else:
                         continue
                 db.execute('DELETE FROM outbox WHERE kind=? AND provider_id=?',
                            (candidate['kind'], candidate['provider_id']))

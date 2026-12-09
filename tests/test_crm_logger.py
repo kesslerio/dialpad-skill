@@ -535,4 +535,29 @@ def test_orphan_dnc_cleanup_preserves_evidence(env, known_number):
     assert load_logged_dnc(env['DIALPAD_CRM_LOGGER_DB']) == ({'4155550111'} if known_number else set())
     crm.enqueue('call', {'call_id': 'later', 'state': 'dispositions'}, environ=env, now=NOW + 7 * 86400 + 1)
     with crm.connect(env) as db:
-        assert not db.execute("SELECT 1 FROM outbox WHERE provider_id='c1'").fetchone()
+        retained = db.execute("SELECT * FROM outbox WHERE provider_id='c1'").fetchone()
+        assert bool(retained) == (not known_number)
+        if retained:
+            assert retained['status'] == 'pending'
+            assert retained['next_attempt_at'] is None
+    if not known_number:
+        crm.enqueue('call', call(), environ=env, now=NOW + 7 * 86400 + 2)
+        assert load_logged_dnc(env['DIALPAD_CRM_LOGGER_DB']) == {'4155550111'}
+
+
+def test_old_non_dnc_enrichment_retains_late_dnc_until_identity(env):
+    from dial_list_scrub import load_logged_dnc
+    crm.enqueue('call', {'call_id': 'c1', 'state': 'recap_unknown'}, environ=env, now=NOW)
+    later = NOW + 8 * 86400
+    crm.enqueue('call', {'call_id': 'c1', 'state': 'dispositions',
+                        'call_dispositions': ['call:dnc']}, environ=env, now=later)
+    crm.enqueue('call', {'call_id': 'unrelated', 'state': 'dispositions'}, environ=env, now=later + 1)
+    with crm.connect(env) as db:
+        retained = db.execute("SELECT * FROM outbox WHERE provider_id='c1'").fetchone()
+        assert retained is not None
+        assert retained['first_seen_at'] == NOW
+        assert retained['status'] == 'pending'
+        assert retained['next_attempt_at'] is None
+    assert load_logged_dnc(env['DIALPAD_CRM_LOGGER_DB']) == set()
+    crm.enqueue('call', call(), environ=env, now=later + 2)
+    assert load_logged_dnc(env['DIALPAD_CRM_LOGGER_DB']) == {'4155550111'}

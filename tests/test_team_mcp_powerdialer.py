@@ -83,6 +83,9 @@ def workflow(tmp_path):
     server = SimpleNamespace(environ={'DIALPAD_POWERDIALER_API_KEY': 'fake-pd',
                                      'DIALPAD_POWERDIALER_CONFIRM_SECRET': 'fake-secret'},
                              db_path=tmp_path / 'sms.db', mcp_config=lambda: config)
+    import crm_logger
+    server.environ['DIALPAD_CRM_LOGGER_DB'] = str(tmp_path / 'crm.db')
+    crm_logger.connect(server.environ).close()
     transport = FakeTransport()
     client = PowerDialerClient(environ=server.environ, transport=transport)
     service = PowerDialerTools(server, client=client, now=lambda: clock[0], sleep=lambda _: None)

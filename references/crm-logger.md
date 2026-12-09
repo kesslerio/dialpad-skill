@@ -8,7 +8,10 @@ are excluded. This worker never sends calls or SMS.
 
 The webhook stores observations in a local SQLite outbox after acknowledging the
 provider. Intake performs no network I/O. Sparse call events merge by call id;
-SMS uses the provider message id. The worker waits for a hangup observation and
+SMS uses the provider message id. Enrichment arriving before identity is stored
+as pending with no worker eligibility; identity later unlocks processing. Intake
+prunes identity-less pending rows older than 24 hours. DNC markers survive until
+the number is known, then enter `dnc_events` immediately. The worker waits for a hangup observation and
 three minutes before fetching the call, AI recap, transcript, and recording links
 through the existing GET-only call client. Missing recap/transcript is retried
 every two minutes until 30 minutes after hangup; then the note is written and the
@@ -19,7 +22,8 @@ The person match is an exact E.164 lookup, limited to two results: zero means
 `person_not_found`, multiple means `ambiguous_phone`, and the returned person's
 stored phone is checked independently. Campaign calls can prefer a LeadListItem's
 lead `external_id` as the Attio person record id when `last_call_id` exactly matches.
-The optional lookup uses the Power Dialer key and falls back to phone matching
+The fetched person's phones must also contain the dialed number; otherwise the
+normal ambiguity-guarded phone lookup runs. The optional lookup uses the Power Dialer key and falls back to phone matching
 on failure. Call data always uses the ordinary Dialpad key.
 
 Each activity creates a person note with direction and our line. Call notes also
@@ -44,12 +48,21 @@ are never created.
 | `DIALPAD_CRM_LOGGER_ENABLED` | `false`; worker does no remote reads or writes when disabled |
 | `DIALPAD_CRM_LOGGER_DRY_RUN` | `true`; writes intended operations to JSONL, no Attio reads/writes or write claims |
 | `DIALPAD_CRM_LOGGER_DRY_RUN_LOG` | `~/niemand/logs/crm_logger-dry-run.jsonl` |
-| `DIALPAD_CRM_LOGGER_DB` | `~/niemand/logs/crm_logger.db`; also set this explicitly for Stream A's scrub |
+| `DIALPAD_CRM_LOGGER_DB` | `~/niemand/logs/crm_logger.db`; shared default with Stream A's scrub |
 | `DIALPAD_CRM_LOGGER_LINES` | Four default lines above |
 | `DIALPAD_API_KEY` | Existing GET-only call-client credential |
 | `ATTIO_API_KEY` | Shared Attio adapter credential |
 | `DIALPAD_POWERDIALER_API_KEY` | Optional campaign identity lookup only |
 | `DIALPAD_CALLS_DB` | Existing call-history database, used for backfill |
+
+Before the first scrub, create the local DB and tables (idempotent, no network):
+
+```sh
+python3 scripts/crm_logger.py init
+```
+
+A missing/unreadable DB or missing `dnc_events` table fails the scrub closed.
+Use the same `DIALPAD_CRM_LOGGER_DB` in both services if overriding the default.
 
 Start with `DIALPAD_CRM_LOGGER_ENABLED=true` and leave dry run enabled:
 
@@ -86,8 +99,8 @@ replays. Local DNC evidence is still ingested on every call event, including lat
 dispositions after a completed note. `dnc_events` holds DNC-like dispositions and
 `call:dnc` results regardless of enable/dry-run settings. Fetched recap/campaign
 results also contribute when the worker runs. Disabled mode does not fetch remote
-DNC evidence. Stream A reads this table as `logged_dnc` when its environment names
-the same `DIALPAD_CRM_LOGGER_DB`.
+DNC evidence. Stream A always reads this table as `logged_dnc`, using the shared default path
+or `DIALPAD_CRM_LOGGER_DB`.
 
 Backfill previews are local and dry-run by default:
 

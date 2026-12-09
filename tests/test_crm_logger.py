@@ -414,3 +414,96 @@ def test_rate_reservation_uses_request_time_after_slow_call_fetch(env, monkeypat
     crm.drain(environ=env, client=remote)
     with crm.connect(env) as db:
         assert db.execute('SELECT requested_at FROM recap_requests').fetchone()[0] == NOW + 70
+
+
+@pytest.mark.parametrize('people,reason', [([], 'person_not_found'), ([{}, {}], 'ambiguous_phone')])
+def test_campaign_wrong_phone_falls_back_without_writing(env, monkeypatch, people, reason):
+    monkeypatch.setattr(crm, 'campaign_match', lambda *a: ('wrong', None))
+    crm.attio.get_record.return_value = {'id': {'record_id': 'wrong'}, 'values': {'phone_numbers': [{'phone_number': '+19999999999'}]}}
+    crm.attio.find_people_by_phone.return_value = people
+    crm.enqueue('call', call(), environ=env, now=NOW)
+    crm.drain(environ=env, client=client(), now=NOW)
+    crm.attio.find_people_by_phone.assert_called_once_with(EXTERNAL, limit=2)
+    crm.attio.create_person_note.assert_not_called()
+    assert row(env)['reason'] == reason
+
+
+@pytest.mark.parametrize('known_number', [False, True])
+def test_sparse_first_dnc_waits_for_identity(env, known_number):
+    from dial_list_scrub import load_logged_dnc
+    sparse = {'call_id': 'c1', 'state': 'dispositions', 'call_dispositions': ['call:dnc']}
+    if known_number:
+        sparse['external_number'] = EXTERNAL
+    assert crm.enqueue('call', sparse, environ=env, now=NOW)
+    assert row(env)['status'] == 'pending'
+    assert row(env)['next_attempt_at'] is None
+    remote = client()
+    crm.drain(environ=env, client=remote, now=NOW)
+    remote.get_call.assert_not_called()
+    assert load_logged_dnc(env['DIALPAD_CRM_LOGGER_DB']) == ({'4155550111'} if known_number else set())
+    assert crm.enqueue('call', call(), environ=env, now=NOW + 2)
+    assert json.loads(row(env)['payload'])['call_dispositions'] == ['call:dnc']
+    assert load_logged_dnc(env['DIALPAD_CRM_LOGGER_DB']) == {'4155550111'}
+    crm.drain(environ=env, client=remote, now=NOW + 2)
+    assert row(env)['status'] == 'done'
+
+
+def test_sparse_identity_out_of_scope_and_expiration(env):
+    crm.enqueue('call', {'call_id': 'c1', 'state': 'recap_unknown'}, environ=env, now=NOW)
+    crm.enqueue('call', call(internal_number='+14155550222'), environ=env, now=NOW + 1)
+    assert row(env)['status'] == 'skipped'
+    crm.enqueue('call', {'call_id': 'orphan', 'state': 'dispositions'}, environ=env, now=NOW)
+    crm.enqueue('call', {'call_id': 'new', 'state': 'dispositions'}, environ=env, now=NOW + 86401)
+    with crm.connect(env) as db:
+        assert not db.execute("SELECT 1 FROM outbox WHERE provider_id='orphan'").fetchone()
+        assert db.execute("SELECT 1 FROM outbox WHERE provider_id='c1'").fetchone()
+
+
+@pytest.mark.parametrize('state', '''calling ringing connected merged hold voicemail missed voicemail_uploaded queued eavesdrop monitor barge hangup admin parked takeover transcription call_transcription recording dispositions csat pcsat recap_summary recap_outcome recap_purposes recap_action_items ai_playbook recap_unknown'''.split())
+def test_all_call_states_alert_boundary(env, monkeypatch, state):
+    import webhook_server as server
+    from test_webhook_call_store import _build_handler
+    monkeypatch.setattr(server, 'WEBHOOK_SECRET', None)
+    monkeypatch.setattr(server, 'record_stored_call', Mock())
+    monkeypatch.setattr(server, 'ops_wake', Mock())
+    monkeypatch.setattr(server.crm_logger, 'enqueue', Mock())
+    monkeypatch.setattr(server, 'resolve_missed_call_context', Mock(return_value={
+        'from_number': EXTERNAL, 'to_number': LINE, 'event_ts_ms': NOW * 1000,
+        'line_display': 'Juan', 'caller_resolution_path': 'payload', 'line_resolution_path': 'payload'}))
+    monkeypatch.setattr(server, 'claim_missed_call_notification', Mock(return_value={'duplicate': True, 'status': 'test'}))
+    handler, status = _build_handler(call(state=state, direction='inbound', duration=0, call_missed=True))
+    server.DialpadWebhookHandler.handle_call_webhook(handler)
+    legacy = state in {'calling', 'ringing', 'connected', 'merged', 'hold', 'missed', 'voicemail_uploaded', 'queued', 'eavesdrop', 'monitor', 'barge', 'hangup', 'admin', 'parked', 'takeover'}
+    assert status['code'] == 200
+    assert server.ops_wake.notify_call_event.call_count == int(legacy)
+    assert server.resolve_missed_call_context.call_count == int(legacy)
+
+
+def test_init_idempotent_without_network(env, monkeypatch):
+    monkeypatch.setattr(crm.os, 'environ', env)
+    monkeypatch.setattr(sys, 'argv', ['crm_logger.py', 'init'])
+    crm.main()
+    crm.main()
+    with crm.connect(env) as db:
+        assert db.execute('SELECT COUNT(*) FROM dnc_events').fetchone()[0] == 0
+    crm.attio.get_record.assert_not_called()
+
+
+def test_sparse_inbound_external_only_is_not_prematurely_skipped(env):
+    assert crm.enqueue('call', {'call_id': 'c1', 'state': 'dispositions',
+        'direction': 'inbound', 'from_number': EXTERNAL, 'disposition': 'call:dnc'}, environ=env, now=NOW)
+    assert row(env)['status'] == 'pending'
+    assert row(env)['next_attempt_at'] is None
+    crm.enqueue('call', call(direction='inbound'), environ=env, now=NOW + 1)
+    assert row(env)['status'] == 'pending'
+    assert row(env)['next_attempt_at'] == NOW + 1
+
+
+def test_campaign_wrong_phone_uses_exact_phone_person(env, monkeypatch):
+    monkeypatch.setattr(crm, 'campaign_match', lambda *a: ('wrong', None))
+    crm.attio.get_record.return_value = {'id': {'record_id': 'wrong'}, 'values': {}}
+    crm.enqueue('call', call(), environ=env, now=NOW)
+    crm.drain(environ=env, client=client(), now=NOW)
+    person = crm.attio.create_person_note.call_args.args[0]
+    assert person['id']['record_id'] == 'person1'
+    assert row(env)['status'] == 'done'

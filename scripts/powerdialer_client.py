@@ -78,21 +78,31 @@ class PowerDialerClient:
             raise CallApiError('upstream_error', 'Power Dialer response malformed') from exc
 
     def pages(self, path, *, query=None):
-        params = dict(query or {}, limit=200)
+        params = {'limit': 200, 'offset': 0, **(query or {})}
+        limit = params['limit']
+        offset = params['offset']
         seen = set()
         for _ in range(1000):
             result = self.request('GET', path, query=params)
             if isinstance(result, list):
                 items, cursor = result, None
-            else:
+            elif isinstance(result, dict) and set(result) <= {'items', 'cursor'}:
                 items, cursor = result.get('items'), result.get('cursor')
+            else:
+                raise CallApiError('invalid_pagination', 'Power Dialer page malformed')
             if not isinstance(items, list) or any(not isinstance(row, dict) for row in items):
-                raise CallApiError('upstream_error', 'Power Dialer page malformed')
+                raise CallApiError('invalid_pagination', 'Power Dialer page malformed')
+            offset += len(items)
             yield from items
-            if not cursor:
-                return
+            if cursor is None or cursor == '':
+                if len(items) < limit:
+                    return
+                params.pop('cursor', None)
+                params['offset'] = offset
+                continue
             if not isinstance(cursor, str) or cursor in seen:
                 break
             seen.add(cursor)
+            params.pop('offset', None)
             params['cursor'] = cursor
-        raise CallApiError('upstream_error', 'Power Dialer pagination incomplete')
+        raise CallApiError('invalid_pagination', 'Power Dialer pagination incomplete')

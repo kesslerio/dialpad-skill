@@ -441,11 +441,17 @@ requested on creation. Launch counts use `GET list/{lead_list_id}.num_rows`
 campaign's potentially unmaterialized `num_items`. The saved list/lead endpoints
 show array responses; the client also accepts `{items, cursor}` pages. Actual
 pagination envelopes and list-count semantics should be confirmed before rollout.
+List reads accept only arrays or `{items, cursor}`; unknown shapes and invalid or
+repeated cursors fail closed. Full pages continue with `limit`/`offset`, following
+`cursor` when supplied. The DNC table uses `limit=100` and continues until a short
+page with no cursor; incomplete pagination drops rows as `dnc_check_failed`.
+The connector uses the service key and configured grants, independent of whether
+the dialing user is a call-center admin. Juan is currently an admin of call center
+4720379212242944 and can create campaigns in the Dialer UI.
 
-Stream B is deliberately not implemented here. Its only seam is the optional
-read-only SQLite source `DIALPAD_CRM_LOGGER_DB`, table
+Stream B's local DNC source is mandatory: `DIALPAD_CRM_LOGGER_DB` defaults to
+`~/niemand/logs/crm_logger.db`, table
 `dnc_events(e164 TEXT PRIMARY KEY, source TEXT, call_id TEXT, seen_at TEXT)`.
-Unset means skip and report `sources_skipped: ["logged_dnc"]`; configured but
-unreadable fails closed. Future logging lines are support `+14159917155`,
-toll-free `+18332974273`, sales `+14155201316`, and Juan `+15612880743`.
-No logger, subscription change, deployment, or call is part of Stream A.
+Run `python3 scripts/crm_logger.py init` before the first scrub. Missing files,
+missing tables, and read errors fail closed as `dnc_check_failed`; the source is
+never silently skipped. See [crm-logger.md](crm-logger.md).

@@ -29,7 +29,7 @@ def test_duplicate_and_normalization(workflow):
     result = call(workflow, 'pd_preview_list', {'rows': [row('(415) 555-0123'), row(PHONE)]})
     assert len(result['kept']) == 1 and result['dropped'] == {'duplicate_phone': 1}
     assert result['kept'][0]['phone_e164'] == '***0123'
-    assert result['sources_skipped'] == ['logged_dnc']
+    assert result['sources_skipped'] == []
     assert PHONE not in json.dumps(result)
 
 
@@ -245,3 +245,56 @@ def test_missing_approval_optout_db_fail_closed(workflow):
     path.unlink()
     assert preview(workflow)['dropped'] == {'dnc_check_failed': 1}
     assert not path.exists()
+
+
+@pytest.mark.parametrize('mode', ['missing', 'no_table', 'corrupt', 'initialized'])
+def test_unset_logger_db_uses_shared_default_fail_closed(workflow, monkeypatch, tmp_path, mode):
+    import crm_logger
+    path = tmp_path / 'default.db'
+    monkeypatch.setattr(crm_logger, 'DEFAULT_DB', str(path))
+    workflow[0].environ.pop('DIALPAD_CRM_LOGGER_DB')
+    if mode == 'initialized':
+        crm_logger.connect({}).close()
+    elif mode == 'no_table':
+        sqlite3.connect(path).close()
+    elif mode == 'corrupt':
+        path.write_text('not sqlite')
+    result = preview(workflow)
+    assert result['sources_skipped'] == []
+    assert result['dropped'] == ({} if mode == 'initialized' else {'dnc_check_failed': 1})
+    assert len(result['kept']) == int(mode == 'initialized')
+
+
+def test_dnc_bare_arrays_page_past_100(workflow):
+    from urllib.parse import urlsplit, parse_qs
+    client = workflow[0].powerdialer.client
+    base = client.transport
+    offsets = []
+    def transport(method, url, *args):
+        parts = urlsplit(url)
+        if parts.path.endswith('/phone'):
+            query = parse_qs(parts.query)
+            assert query['limit'] == ['100']
+            offset = int(query['offset'][0])
+            offsets.append(offset)
+            items = [{'e164': '+1415555%04d' % n} for n in range(100)] if offset == 0 else [{'e164': PHONE}]
+            return 200, json.dumps(items).encode()
+        return base(method, url, *args)
+    client.transport = transport
+    assert preview(workflow)['dropped'] == {'dialer_dnc': 1}
+    assert offsets == [0, 100]
+
+
+@pytest.mark.parametrize('response', [{'data': []}, {'items': [], 'next': 'page2'}, {'items': [], 'cursor': True}, {'items': [], 'cursor': 'repeat'}])
+def test_list_unexpected_shapes_and_unfollowable_hints_fail_closed(workflow, response):
+    workflow[1].statuses['GET', '/phone'] = (200, json.dumps(response).encode())
+    assert preview(workflow)['dropped'] == {'dnc_check_failed': 1}
+
+
+def test_full_envelope_without_cursor_continues_by_offset():
+    from powerdialer_client import PowerDialerClient
+    from unittest.mock import Mock
+    client = PowerDialerClient(environ={})
+    client.request = Mock(side_effect=[{'items': [{'id': n} for n in range(100)], 'cursor': None}, {'items': [{'id': 100}]}])
+    assert len(list(client.pages('/phone', query={'limit': 100}))) == 101
+    assert client.request.call_args.kwargs['query']['offset'] == 100

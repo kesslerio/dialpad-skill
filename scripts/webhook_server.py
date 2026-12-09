@@ -6573,7 +6573,7 @@ class DialpadWebhookHandler(BaseHTTPRequestHandler):
                 log_line("CRM call enqueue unavailable")
 
         call_event_state = str(data.get("state") or data.get("call_state") or "").lower()
-        if call_event_state in crm_logger.ENRICHMENT_STATES:
+        if crm_logger.is_enrichment_state(call_event_state):
             try:
                 self._ack_webhook_200(stored=True)
             finally:

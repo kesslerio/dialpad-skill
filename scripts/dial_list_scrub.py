@@ -1,6 +1,6 @@
 """Fail-closed dial-list filtering; all database access is read-only.
 
-Stream B may supply dnc_events via DIALPAD_CRM_LOGGER_DB; no logger is built here.
+The local logger dnc_events table is mandatory, including at its default path.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import nanp_area_code_timezones
 import send_gate
 import sms_approval
 from team_calls import CallApiError
+from crm_logger import db_path
 
 
 class ScrubError(Exception):
@@ -115,21 +116,20 @@ class DialListScrubber:
             raise ScrubError('invalid_argument', 'rows must be an array of at most 500 objects')
         try:
             dnc = set()
-            for row in self.client.pages('/phone', query={'filters': 'dnc=True'}):
+            for row in self.client.pages('/phone', query={'filters': 'dnc=True', 'limit': 100, 'offset': 0}):
                 phone = row.get('e164')
                 if not isinstance(phone, str) or not re.fullmatch(r'\+[1-9][0-9]{1,14}', phone):
                     raise ValueError('invalid DNC entry')
                 dnc.add(phone)
         except Exception as exc:
-            raise ScrubError('dnc_source_unavailable', 'Dialer company DNC table unavailable') from exc
+            if isinstance(exc, CallApiError) and exc.reason == 'invalid_pagination':
+                dnc = None
+            else:
+                raise ScrubError('dnc_source_unavailable', 'Dialer company DNC table unavailable') from exc
         sources = []
         skipped = []
         loaders = [self.sms_source, self.stop_source]
-        logger_db = self.environ.get('DIALPAD_CRM_LOGGER_DB')
-        if logger_db:
-            loaders.append(lambda: self.logged_source(logger_db))
-        else:
-            skipped.append('logged_dnc')
+        loaders.append(lambda: self.logged_source(db_path(self.environ)))
         for load in loaders:
             try:
                 result = load()
@@ -146,7 +146,9 @@ class DialListScrubber:
                     reason = 'duplicate_phone'
                 seen.add(phone)
             if not reason:
-                if phone in dnc:
+                if dnc is None:
+                    reason = 'dnc_check_failed'
+                elif phone in dnc:
                     reason = 'dialer_dnc'
                 else:
                     try:

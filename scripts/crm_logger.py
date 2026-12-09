@@ -19,7 +19,17 @@ from team_calls import DialpadCallsClient, recording_section
 
 DEFAULT_LINES = '+15612880743,+14155201316,+14159917155,+18332974273'
 DNC = re.compile(r"do not call|\bdnc\b|remove me|stop calling|don't call|call:dnc", re.I)
-ENRICHMENT_STATES = {'dispositions', 'call_transcription', 'recap_summary', 'recap_outcome', 'voicemail'}
+ENRICHMENT_STATES = {'dispositions', 'call_transcription', 'recap_summary', 'recap_outcome', 'voicemail',
+                     'ai_playbook', 'transcription', 'recording', 'csat', 'pcsat'}
+DEFAULT_DB = '~/niemand/logs/crm_logger.db'
+
+
+def db_path(env):
+    return Path(env.get('DIALPAD_CRM_LOGGER_DB') or DEFAULT_DB).expanduser()
+
+
+def is_enrichment_state(state):
+    return state in ENRICHMENT_STATES or state.startswith('recap_')
 
 
 def enabled(env, key, default=False):
@@ -42,7 +52,7 @@ def lines(env):
 
 
 def connect(env):
-    path = Path(env.get('DIALPAD_CRM_LOGGER_DB', '~/niemand/logs/crm_logger.db')).expanduser()
+    path = db_path(env)
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=0.1)
     db.row_factory = sqlite3.Row
@@ -91,7 +101,7 @@ def record_dnc(db, number, data, provider_id, now, source='dialpad', *, commit=T
                 collect(child)
 
     collect(data)
-    if number and DNC.search(json.dumps(evidence)):
+    if number and (data.get('_dnc_disposition') or DNC.search(json.dumps(evidence))):
         db.execute('INSERT OR REPLACE INTO dnc_events VALUES (?,?,?,?)', (number, source, provider_id, now))
         if commit:
             db.commit()
@@ -110,6 +120,7 @@ def enqueue(kind, data, *, environ=None, now=None):
     with closing(connect(env)) as db:
         # The read/merge/upsert is one transaction across concurrent webhook threads.
         db.execute('BEGIN IMMEDIATE')
+        db.execute("DELETE FROM outbox WHERE status='pending' AND next_attempt_at IS NULL AND first_seen_at < ?", (now - 86400,))
         old = db.execute('SELECT * FROM outbox WHERE kind=? AND provider_id=?', (kind, provider_id)).fetchone()
         merged = json.loads(old['payload']) if old else {}
         at = event_time(data, now)
@@ -118,12 +129,18 @@ def enqueue(kind, data, *, environ=None, now=None):
         for key, value in data.items():
             if value is not None and (latest or key not in merged or key in {'call_dispositions', 'disposition', 'result_code'}):
                 merged[key] = value
-        line, external, direction = identity(merged, kind, lines(env))
-        if line not in lines(env) or external in (lines(env) | set(DEFAULT_LINES.split(','))) or merged.get('is_internal') is True or not external or direction not in {'inbound', 'outbound'}:
-            return False
         state = str(data.get('state') or data.get('call_state') or '').lower()
+        # Keep DNC evidence even if a later disposition replaces its field.
+        if kind == 'call' and DNC.search(json.dumps([data.get(k) for k in ('call_dispositions', 'disposition', 'result_code', 'result', 'dispositions')])):
+            merged['_dnc_disposition'] = True
+        line, external, direction = identity(merged, kind, lines(env))
+        eligible = True
+        if line not in lines(env) or external in (lines(env) | set(DEFAULT_LINES.split(','))) or merged.get('is_internal') is True or not external or direction not in {'inbound', 'outbound'}:
+            eligible = False
+            if not old and not (kind == 'call' and is_enrichment_state(state)):
+                return False
         if kind == 'call':
-            record_dnc(db, external, data, provider_id, now, commit=False)
+            record_dnc(db, external, merged, provider_id, now, commit=False)
         hangup = old['hangup_at'] if old else None
         if kind == 'call' and state == 'hangup':
             hangup = hangup or ((parse_timestamp_ms(data.get('date_ended')) or at * 1000) / 1000)
@@ -133,10 +150,14 @@ def enqueue(kind, data, *, environ=None, now=None):
               VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,provider_id) DO UPDATE SET
               line=excluded.line, external_number=excluded.external_number, direction=excluded.direction,
               last_event_state=excluded.last_event_state,last_event_at=excluded.last_event_at,
+              next_attempt_at=COALESCE(outbox.next_attempt_at,excluded.next_attempt_at),
               payload=excluded.payload,hangup_at=COALESCE(outbox.hangup_at,excluded.hangup_at)''',
               (kind, provider_id, line, external, direction, old['first_seen_at'] if old else now,
-               state if latest else old['last_event_state'], at if latest else old['last_event_at'], now,
+               state if latest else old['last_event_state'], at if latest else old['last_event_at'], now if eligible else None,
                json.dumps(merged), hangup))
+            raw_line, _, _ = identity(merged, kind)
+            if not eligible and raw_line and external and direction in {'inbound', 'outbound'}:
+                db.execute("UPDATE outbox SET status='skipped',reason='line_not_eligible' WHERE kind=? AND provider_id=? AND status='pending'", (kind, provider_id))
     return True
 
 
@@ -240,6 +261,9 @@ def process(db, row, env, client, now, *, clock=None):
     if not dry:
         if external_id:
             person = attio.get_record('people', external_id)
+            phones = ((person or {}).get('values') or {}).get('phone_numbers') or []
+            if row['external_number'] not in {phone(p.get('phone_number') or p.get('original_phone_number')) for p in phones if isinstance(p, dict)}:
+                person = None
         if not person:
             people = attio.find_people_by_phone(row['external_number'], limit=2)
             if len(people) != 1:
@@ -314,7 +338,7 @@ def drain(*, limit=50, environ=None, client=None, now=None):
     try:
         with closing(connect(env)) as db:
             # Serialize drain processes, including read/modify/write deal counters.
-            lock_path = Path(env.get('DIALPAD_CRM_LOGGER_DB', '~/niemand/logs/crm_logger.db')).expanduser().with_suffix('.lock')
+            lock_path = db_path(env).with_suffix('.lock')
             import fcntl
             with lock_path.open('a') as lock:
                 try:
@@ -368,13 +392,17 @@ def backfill(since, *, dry_run=True, environ=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('init')
     worker = commands.add_parser('drain')
     worker.add_argument('--limit', type=int, default=50)
     fill = commands.add_parser('backfill')
     fill.add_argument('--since', required=True)
     fill.add_argument('--dry-run', action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
-    if args.command == 'drain':
+    if args.command == 'init':
+        with closing(connect(os.environ)):
+            pass
+    elif args.command == 'drain':
         drain(limit=args.limit)
     else:
         backfill(args.since, dry_run=args.dry_run)

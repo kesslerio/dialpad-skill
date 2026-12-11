@@ -25,6 +25,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(crm.attio, 'find_people_by_phone', Mock(return_value=[person]))
     monkeypatch.setattr(crm.attio, 'get_record', Mock(return_value=person))
     monkeypatch.setattr(crm.attio, 'create_person_note', Mock(return_value='note1'))
+    monkeypatch.setattr(crm.attio, 'find_person_note_id', Mock(return_value=None))
     monkeypatch.setattr(crm.attio, 'open_deal_for_person', Mock(return_value={'id': {'record_id': 'deal1'}, 'values': {'outreach_attempt_count': [{'value': 4}]}}))
     monkeypatch.setattr(crm.attio, 'update_deal_values', Mock(return_value={}))
     return env
@@ -175,6 +176,74 @@ def test_uncertain_note_never_retried(env):
     assert row(env)['status'] == 'error'
 
 
+def test_logger_attio_timeout_defaults_to_20(env):
+    crm.enqueue('sms', sms(), environ=env, now=NOW)
+    crm.drain(environ=env, now=NOW)
+    assert crm.attio.find_people_by_phone.call_args.kwargs['timeout'] == 20.0
+    assert crm.attio.create_person_note.call_args.kwargs['timeout'] == 20.0
+    assert crm.attio.open_deal_for_person.call_args.kwargs['timeout'] == 20.0
+    assert crm.attio.update_deal_values.call_args.kwargs['timeout'] == 20.0
+
+
+def test_logger_attio_timeout_env_override(env):
+    env['DIALPAD_CRM_LOGGER_ATTIO_TIMEOUT_SECONDS'] = '17.5'
+    crm.enqueue('sms', sms(), environ=env, now=NOW)
+    crm.drain(environ=env, now=NOW)
+    assert crm.attio.create_person_note.call_args.kwargs['timeout'] == 17.5
+    assert crm.attio.update_deal_values.call_args.kwargs['timeout'] == 17.5
+
+
+def test_note_network_timeout_reconciled_by_marker(env):
+    crm.attio.create_person_note.side_effect = crm.attio.AttioError('network')
+    crm.attio.find_person_note_id.return_value = 'note-existing'
+    crm.enqueue('sms', sms(), environ=env, now=NOW)
+    crm.drain(environ=env, now=NOW)
+    assert crm.attio.create_person_note.call_count == 1
+    crm.attio.find_person_note_id.assert_called_once()
+    assert crm.attio.find_person_note_id.call_args.args[1] == 'Dialpad sms id: s1'
+    assert crm.attio.find_person_note_id.call_args.kwargs['timeout'] == 20.0
+    assert crm.attio.update_deal_values.call_count == 1
+    assert row(env)['status'] == 'done'
+    with crm.connect(env) as db:
+        write = db.execute("SELECT * FROM crm_writes WHERE step='note'").fetchone()
+    assert write['status'] == 'done'
+    assert write['attio_note_id'] == 'note-existing'
+
+
+def test_note_network_timeout_without_marker_stays_uncertain(env):
+    crm.attio.create_person_note.side_effect = crm.attio.AttioError('network')
+    crm.enqueue('sms', sms(), environ=env, now=NOW)
+    crm.drain(environ=env, now=NOW)
+    crm.drain(environ=env, now=NOW + 500)
+    assert crm.attio.create_person_note.call_count == 1
+    assert crm.attio.find_person_note_id.call_count == 1
+    crm.attio.update_deal_values.assert_not_called()
+    assert row(env)['status'] == 'error'
+    assert row(env)['reason'] == 'write_uncertain'
+
+
+def test_note_http_error_does_not_reconcile(env):
+    crm.attio.create_person_note.side_effect = crm.attio.AttioError('http_500')
+    crm.enqueue('sms', sms(), environ=env, now=NOW)
+    crm.drain(environ=env, now=NOW)
+    crm.attio.find_person_note_id.assert_not_called()
+    assert row(env)['status'] == 'error'
+    assert row(env)['reason'] == 'write_uncertain'
+
+
+def test_write_uncertain_stderr_has_cause_without_phone(env, capsys):
+    crm.attio.create_person_note.side_effect = crm.attio.AttioError('http_500')
+    crm.enqueue('sms', sms(), environ=env, now=NOW)
+    crm.drain(environ=env, now=NOW)
+    err = capsys.readouterr().err
+    assert 'kind=sms' in err
+    assert 'provider_id=s1' in err
+    assert 'AttioError:http_500' in err
+    assert EXTERNAL not in err
+    assert '4155550111' not in err
+    assert 'hello' not in err
+
+
 @pytest.mark.parametrize('state', sorted(crm.ENRICHMENT_STATES))
 def test_new_webhook_states_no_alerts(env, monkeypatch, state):
     import webhook_server as server
@@ -246,7 +315,7 @@ def test_campaign_prefers_record_id_and_captures_dnc(env, monkeypatch):
     monkeypatch.setattr(powerdialer_client, 'PowerDialerClient', Mock(return_value=remote))
     crm.enqueue('call', call(campaign_id='camp1'), environ=env, now=NOW)
     crm.drain(environ=env, client=client(), now=NOW)
-    crm.attio.get_record.assert_called_once_with('people', 'person1')
+    crm.attio.get_record.assert_called_once_with('people', 'person1', timeout=20.0)
     crm.attio.find_people_by_phone.assert_not_called()
     assert remote.pages.call_args.kwargs['query'] == {'filters': 'last_call_id=c1,campaign_id=camp1'}
     from dial_list_scrub import load_logged_dnc
@@ -261,7 +330,7 @@ def test_campaign_failure_falls_back(env, monkeypatch):
     monkeypatch.setattr(powerdialer_client, 'PowerDialerClient', Mock(return_value=remote))
     crm.enqueue('call', call(campaign_id='camp1'), environ=env, now=NOW)
     crm.drain(environ=env, client=client(), now=NOW)
-    crm.attio.find_people_by_phone.assert_called_once_with(EXTERNAL, limit=2)
+    crm.attio.find_people_by_phone.assert_called_once_with(EXTERNAL, limit=2, timeout=20.0)
     assert row(env)['status'] == 'done'
 
 
@@ -423,7 +492,7 @@ def test_campaign_wrong_phone_falls_back_without_writing(env, monkeypatch, peopl
     crm.attio.find_people_by_phone.return_value = people
     crm.enqueue('call', call(), environ=env, now=NOW)
     crm.drain(environ=env, client=client(), now=NOW)
-    crm.attio.find_people_by_phone.assert_called_once_with(EXTERNAL, limit=2)
+    crm.attio.find_people_by_phone.assert_called_once_with(EXTERNAL, limit=2, timeout=20.0)
     crm.attio.create_person_note.assert_not_called()
     assert row(env)['reason'] == reason
 

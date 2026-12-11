@@ -52,6 +52,7 @@ are never created.
 | `DIALPAD_CRM_LOGGER_DRY_RUN_LOG` | `~/niemand/logs/crm_logger-dry-run.jsonl` |
 | `DIALPAD_CRM_LOGGER_DB` | `~/niemand/logs/crm_logger.db`; shared default with Stream A's scrub |
 | `DIALPAD_CRM_LOGGER_LINES` | Four default lines above |
+| `DIALPAD_CRM_LOGGER_ATTIO_TIMEOUT_SECONDS` | `20`; Attio timeout for logger reads/writes. The webhook adapter default remains `ATTIO_HTTP_TIMEOUT_SECONDS` (2.5 seconds) |
 | `DIALPAD_API_KEY` | Existing GET-only call-client credential |
 | `ATTIO_API_KEY` | Shared Attio adapter credential |
 | `DIALPAD_POWERDIALER_API_KEY` | Optional campaign identity lookup only |
@@ -89,7 +90,10 @@ separate legacy behavior and dedupe ledger are unchanged.
 
 `outbox` is keyed by `(kind, provider_id)`. `crm_writes` has independent permanent
 `note` and `deal` claims, committed **before** a remote write. Claims are never
-released: a timeout or crash might mean Attio accepted the request. Such an entry
+released: a timeout or crash might mean Attio accepted the request. After a
+note-write transport failure, the worker performs one read-only lookup for the
+note containing that activity's exact Dialpad provider-id marker line and adopts
+that existing note when present; it never re-posts the note. Otherwise the entry
 is `error`/`write_uncertain` and requires operator reconciliation with Attio;
 blind retries cannot duplicate notes or double-apply counters. If the state DB or
 claim is unavailable, no write occurs. A process lock serializes drains and deal

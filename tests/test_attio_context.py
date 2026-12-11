@@ -207,5 +207,65 @@ class HardeningTests(unittest.TestCase):
         self.assertNotIn("SENTINEL-SECRET-123", buf.getvalue())
 
 
+class TimeoutTests(unittest.TestCase):
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b"{}"
+
+    def test_request_default_timeout_is_webhook_default(self):
+        with patch.object(attio, "_api_key", return_value="key"), \
+             patch.object(attio.urllib.request, "urlopen", return_value=self.Response()) as opened:
+            attio._request("GET", "/objects/people/records/person-1")
+        self.assertEqual(opened.call_args.kwargs["timeout"], attio.HTTP_TIMEOUT)
+        self.assertEqual(attio.HTTP_TIMEOUT, 2.5)
+
+    def test_request_explicit_timeout_overrides_default(self):
+        with patch.object(attio, "_api_key", return_value="key"), \
+             patch.object(attio.urllib.request, "urlopen", return_value=self.Response()) as opened:
+            attio._request("GET", "/objects/people/records/person-1", timeout=20)
+        self.assertEqual(opened.call_args.kwargs["timeout"], 20)
+
+    def test_logger_helpers_forward_timeout(self):
+        def fake_request(method, path, body=None, timeout=None):
+            if method == "POST" and path == "/objects/people/records/query":
+                return {"data": [PERSON]}
+            if method == "POST" and path == "/notes":
+                return {"data": {"id": {"note_id": "note-1"}}}
+            if method == "GET" and path == "/objects/deals/records/deal-1":
+                return {"data": DEAL}
+            return {"data": PERSON}
+
+        with patch.object(attio, "_request", side_effect=fake_request) as request:
+            attio.get_record("people", "person-1", timeout=20)
+            attio.find_people_by_phone("+14155550140", timeout=20)
+            attio.create_person_note(PERSON, "hello", timeout=20)
+            attio.open_deal_for_person(PERSON, timeout=20)
+            attio.update_deal_values("deal-1", {"last_outreach_channel": "SMS"}, timeout=20)
+        self.assertEqual(len(request.call_args_list), 5)
+        self.assertTrue(all(call.kwargs["timeout"] == 20 for call in request.call_args_list))
+
+    def test_find_person_note_id_matches_exact_marker_line(self):
+        notes = {"data": [
+            {"id": {"note_id": "other"}, "content_plaintext": "Dialpad sms id: s10"},
+            {"id": {"note_id": "note-1"}, "content_plaintext": "body\nDialpad sms id: s1"},
+        ]}
+        with patch.object(attio, "_request", return_value=notes) as request:
+            note_id = attio.find_person_note_id(PERSON, "Dialpad sms id: s1", timeout=20)
+        self.assertEqual(note_id, "note-1")
+        self.assertEqual(request.call_args.args[:2], ("GET", "/notes?parent_object=people&parent_record_id=person-1&limit=50"))
+        self.assertEqual(request.call_args.kwargs["timeout"], 20)
+
+    def test_find_person_note_id_requires_exact_line(self):
+        notes = {"data": [{"id": {"note_id": "note-1"}, "content_plaintext": "Dialpad sms id: s10"}]}
+        with patch.object(attio, "_request", return_value=notes):
+            self.assertIsNone(attio.find_person_note_id(PERSON, "Dialpad sms id: s1"))
+
+
 if __name__ == "__main__":
     unittest.main()

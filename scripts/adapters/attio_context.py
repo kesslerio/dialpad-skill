@@ -31,6 +31,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ATTIO_BASE = os.environ.get("ATTIO_API_BASE", "https://api.attio.com/v2").rstrip("/")
@@ -68,7 +69,7 @@ def _api_key():
     return os.environ.get("ATTIO_API_KEY", "")
 
 
-def _request(method, path, body=None):
+def _request(method, path, body=None, timeout=None):
     if not _api_key():
         raise AttioError("missing_api_key")
     data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -83,7 +84,7 @@ def _request(method, path, body=None):
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT if timeout is None else timeout) as resp:
             return json.loads(resp.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as exc:
         raise AttioError(f"http_{exc.code}") from exc
@@ -91,19 +92,25 @@ def _request(method, path, body=None):
         raise AttioError("network") from exc
 
 
-def _query_records(object_slug, filt, limit=1):
+def _request_with_timeout(method, path, body=None, timeout=None):
+    if timeout is None:
+        return _request(method, path) if body is None else _request(method, path, body)
+    return _request(method, path, timeout=timeout) if body is None else _request(method, path, body, timeout=timeout)
+
+
+def _query_records(object_slug, filt, limit=1, timeout=None):
     body = {"limit": limit}
     if filt:
         body["filter"] = filt
-    return _request("POST", f"/objects/{object_slug}/records/query", body).get("data") or []
+    return _request_with_timeout("POST", f"/objects/{object_slug}/records/query", body, timeout).get("data") or []
 
 
-def get_record(object_slug, record_id):
+def get_record(object_slug, record_id, timeout=None):
     """GET a single record; returns the record dict or None (never raises)."""
     if not record_id:
         return None
     try:
-        return _request("GET", f"/objects/{object_slug}/records/{record_id}").get("data")
+        return _request_with_timeout("GET", f"/objects/{object_slug}/records/{record_id}", timeout=timeout).get("data")
     except AttioError:
         return None
 
@@ -224,7 +231,7 @@ def find_person_by_phone(phone):
     return recs[0] if recs else None
 
 
-def find_people_by_phone(phone, limit=2):
+def find_people_by_phone(phone, limit=2, timeout=None):
     """Return up to ``limit`` Attio people matching ``phone`` (default 2).
 
     Used by the S5 note write-back to detect an AMBIGUOUS phone (a shared /
@@ -235,7 +242,7 @@ def find_people_by_phone(phone, limit=2):
     """
     if not phone:
         return []
-    return _query_records("people", {"phone_numbers": phone}, limit=limit)
+    return _query_records("people", {"phone_numbers": phone}, limit=limit, timeout=timeout)
 
 
 def find_person_by_email(email):
@@ -261,7 +268,7 @@ def person_record_id(person):
     return None
 
 
-def create_person_note(person, content, *, title="Inbound SMS", full_content=False):
+def create_person_note(person, content, *, title="Inbound SMS", full_content=False, timeout=None):
     """POST a plaintext note onto a person record's timeline. Returns the note id, or None.
 
     Fail-closed like every helper here: raises ``AttioError`` on transport/API
@@ -298,7 +305,7 @@ def create_person_note(person, content, *, title="Inbound SMS", full_content=Fal
             "content": text,
         }
     }
-    resp = _request("POST", "/notes", body)
+    resp = _request_with_timeout("POST", "/notes", body, timeout)
     note_id = None
     if isinstance(resp, dict):
         ident = (resp.get("data") or {}).get("id")
@@ -307,6 +314,25 @@ def create_person_note(person, content, *, title="Inbound SMS", full_content=Fal
     # A 2xx with an unexpected id envelope still means the note was created; return
     # a truthy sentinel so the caller records success rather than a silent no-op.
     return note_id or True
+
+
+def find_person_note_id(person, marker, timeout=None):
+    """Return the id of a person note containing ``marker`` as an exact line, else None."""
+    record_id = person_record_id(person)
+    if not record_id or not marker:
+        return None
+    query = urllib.parse.urlencode({"parent_object": "people", "parent_record_id": record_id, "limit": 50})
+    resp = _request_with_timeout("GET", "/notes?" + query, timeout=timeout)
+    for note in (resp or {}).get("data") or []:
+        if not isinstance(note, dict):
+            continue
+        content = note.get("content_plaintext")
+        if not isinstance(content, str) or marker not in content.splitlines():
+            continue
+        ident = note.get("id")
+        if isinstance(ident, dict) and ident.get("note_id"):
+            return ident["note_id"]
+    return None
 
 
 def deal_for_person(person):
@@ -321,22 +347,22 @@ def deal_for_person(person):
     return None
 
 
-def open_deal_for_person(person):
+def open_deal_for_person(person, timeout=None):
     """Most recently updated linked deal whose stage is not Won/Lost."""
     candidates = []
     for ref in ((person or {}).get("values") or {}).get("associated_deals") or []:
         if not isinstance(ref, dict) or not ref.get("target_record_id"):
             continue
         # Use _request directly: a failed read must not look like 'no deal'.
-        deal = _request("GET", "/objects/deals/records/" + ref["target_record_id"]).get("data")
+        deal = _request_with_timeout("GET", "/objects/deals/records/" + ref["target_record_id"], timeout=timeout).get("data")
         if deal and (_status_title(deal.get("values") or {}) or "").lower() not in {"won", "lost", "closed won", "closed lost"}:
             candidates.append(deal)
     return max(candidates, key=lambda d: str(d.get("updated_at") or d.get("created_at") or ""), default=None)
 
 
-def update_deal_values(deal_id, values):
+def update_deal_values(deal_id, values, timeout=None):
     """Update only the supplied attributes, through the shared Attio transport."""
-    return _request("PATCH", "/objects/deals/records/" + deal_id, {"data": {"values": values}})
+    return _request_with_timeout("PATCH", "/objects/deals/records/" + deal_id, {"data": {"values": values}}, timeout)
 
 
 def _company_name(deal_values):

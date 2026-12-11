@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import time
 from zoneinfo import ZoneInfo
 
@@ -206,6 +207,20 @@ def finish(db, row, status, reason=None, next_at=None):
         db.execute('UPDATE outbox SET status=?,reason=?,next_attempt_at=?,attempts=attempts+1 WHERE kind=? AND provider_id=?', (status, reason, next_at, row['kind'], row['provider_id']))
 
 
+def attio_timeout(env):
+    return float(env.get('DIALPAD_CRM_LOGGER_ATTIO_TIMEOUT_SECONDS', '20'))
+
+
+def exception_cause(exc):
+    if isinstance(exc, attio.AttioError):
+        return f'{type(exc).__name__}:{exc}'
+    return type(exc).__name__
+
+
+def log_write_failure(row, cause):
+    print(f"crm_logger write error kind={row['kind']} provider_id={row['provider_id']} cause={cause}", file=sys.stderr)
+
+
 def campaign_match(data, call_id, env):
     target = data.get('target') or {}
     is_campaign = data.get('campaign_id') or str(data.get('call_center_id') or target.get('id')) == '4720379212242944'
@@ -275,14 +290,16 @@ def process(db, row, env, client, now, *, clock=None):
     # Dry runs need no Attio reads and never consume write claims.
     dry = enabled(env, 'DIALPAD_CRM_LOGGER_DRY_RUN', True)
     person = None
+    timeout = None
     if not dry:
+        timeout = attio_timeout(env)
         if external_id:
-            person = attio.get_record('people', external_id)
+            person = attio.get_record('people', external_id, timeout=timeout)
             phones = ((person or {}).get('values') or {}).get('phone_numbers') or []
             if row['external_number'] not in {phone(p.get('phone_number') or p.get('original_phone_number')) for p in phones if isinstance(p, dict)}:
                 person = None
         if not person:
-            people = attio.find_people_by_phone(row['external_number'], limit=2)
+            people = attio.find_people_by_phone(row['external_number'], limit=2, timeout=timeout)
             if len(people) != 1:
                 finish(db, row, 'skipped', 'ambiguous_phone' if people else 'person_not_found')
                 return
@@ -324,22 +341,31 @@ def process(db, row, env, client, now, *, clock=None):
         finish(db, row, 'pending', 'dry_run', now + 120)
         return
     if claim(db, row, 'note', now):
-        note_id = attio.create_person_note(person, body, title=title, full_content=True)
+        try:
+            note_id = attio.create_person_note(person, body, title=title, full_content=True, timeout=timeout)
+        except attio.AttioError as exc:
+            if str(exc) != 'network':
+                raise
+            marker = f"Dialpad {row['kind']} id: {row['provider_id']}"
+            note_id = attio.find_person_note_id(person, marker, timeout=timeout)
+            if not note_id:
+                raise
         if not note_id:
             raise RuntimeError('note_write_failed')
         with db:
             db.execute("UPDATE crm_writes SET status='done',attio_note_id=? WHERE kind=? AND provider_id=? AND step='note'", (str(note_id), row['kind'], row['provider_id']))
     note = db.execute("SELECT status FROM crm_writes WHERE kind=? AND provider_id=? AND step='note'", (row['kind'], row['provider_id'])).fetchone()
     if note['status'] != 'done':
+        log_write_failure(row, 'note_write_uncertain')
         finish(db, row, 'error', 'note_write_uncertain')
         return
-    deal = attio.open_deal_for_person(person)
+    deal = attio.open_deal_for_person(person, timeout=timeout)
     if deal and claim(db, row, 'deal', now):
         if row['direction'] == 'outbound':
             current = (deal.get('values') or {}).get('outreach_attempt_count') or []
             values['outreach_attempt_count'] = float(current[0].get('value') or 0) + 1 if current else 1
         deal_id = deal['id']['record_id']
-        attio.update_deal_values(deal_id, values)
+        attio.update_deal_values(deal_id, values, timeout=timeout)
         with db:
             db.execute("UPDATE crm_writes SET status='done',deal_id=? WHERE kind=? AND provider_id=? AND step='deal'", (deal_id, row['kind'], row['provider_id']))
     uncertain = db.execute("SELECT 1 FROM crm_writes WHERE kind=? AND provider_id=? AND status!='done'", (row['kind'], row['provider_id'])).fetchone()
@@ -366,7 +392,8 @@ def drain(*, limit=50, environ=None, client=None, now=None):
                 for row in rows:
                     try:
                         process(db, row, env, client or DialpadCallsClient(environ=env), clock(), clock=clock)
-                    except Exception:
+                    except Exception as exc:
+                        log_write_failure(row, exception_cause(exc))
                         claimed = db.execute("SELECT 1 FROM crm_writes WHERE kind=? AND provider_id=? AND status!='done'", (row['kind'], row['provider_id'])).fetchone()
                         finish(db, row, 'error' if claimed else 'pending', 'write_uncertain' if claimed else 'fetch_failed', now + 120)
                 return len(rows)

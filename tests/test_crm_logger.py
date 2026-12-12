@@ -34,7 +34,7 @@ def env(tmp_path, monkeypatch):
 def call(**overrides):
     return dict({'call_id': 'c1', 'state': 'hangup', 'direction': 'outbound',
                  'internal_number': LINE, 'external_number': EXTERNAL,
-                 'date_ended': (NOW - 240) * 1000, 'talk_time': 192, 'duration': 192}, **overrides)
+                 'date_ended': (NOW - 240) * 1000, 'talk_time': 192000, 'duration': 192431.5}, **overrides)
 
 
 def client(data=None):
@@ -116,10 +116,10 @@ def test_scope(env, change):
 
 @pytest.mark.parametrize('text,expected', [('bad number', 'Bad Number'), ('wrong number', 'Bad Number'), ('not interested', 'Not Interested'), ('callback tomorrow', 'Callback Scheduled'), ('busy', 'Busy'), ('no answer', 'No Answer'), ('voicemail left', 'Left Voicemail'), ('connected', 'Connected')])
 def test_outcome_disposition_precedence(text, expected):
-    assert crm.outcome({'call_dispositions': [text], 'talk_time': 90}) == expected
+    assert crm.outcome({'call_dispositions': [text], 'talk_time': 90000}) == expected
 
 
-@pytest.mark.parametrize('facts,expected', [({'talk_time': 31}, 'Connected'), ({'voicemail_left': True}, 'Left Voicemail'), ({'call_missed': True}, 'No Answer'), ({'date_connected': NOW, 'talk_time': 15}, None)])
+@pytest.mark.parametrize('facts,expected', [({'talk_time': 31000}, 'Connected'), ({'date_connected': NOW, 'talk_time': 31}, None), ({'date_connected': NOW, 'talk_time': 30000}, None), ({'voicemail_left': True}, 'Left Voicemail'), ({'call_missed': True}, 'No Answer'), ({'date_connected': NOW, 'talk_time': 15000}, None), ({'date_connected': NOW, 'talk_time': 2706}, None)])
 def test_outcome_facts(facts, expected):
     assert crm.outcome(facts) == expected
 
@@ -630,3 +630,25 @@ def test_old_non_dnc_enrichment_retains_late_dnc_until_identity(env):
     assert load_logged_dnc(env['DIALPAD_CRM_LOGGER_DB']) == set()
     crm.enqueue('call', call(), environ=env, now=later + 2)
     assert load_logged_dnc(env['DIALPAD_CRM_LOGGER_DB']) == {'4155550111'}
+
+
+@pytest.mark.parametrize('ms,expected', [(None, '0m 00s'), (0, '0m 00s'), (2706.35, '0m 03s'), (112935.215, '1m 53s'), (1632199.222, '27m 12s'), (3725000, '1h 02m 05s'), ('bad', '0m 00s')])
+def test_human_duration_from_dialpad_ms(ms, expected):
+    assert crm.human_duration(crm.ms_to_seconds(ms)) == expected
+
+
+def test_call_note_duration_is_human_seconds_not_ms(env):
+    crm.enqueue('call', call(), environ=env, now=NOW)
+    crm.drain(environ=env, client=client(), now=NOW)
+    args = crm.attio.create_person_note.call_args
+    assert '3m 12s' in args.kwargs['title'] and 'Connected' in args.kwargs['title']
+    assert 'Duration: 3m 12s\n' in args.args[1]
+    assert '192431' not in args.args[1]
+
+
+def test_short_ms_call_is_not_connected(env):
+    short = call(talk_time=2706, duration=2706.35, date_connected=(NOW - 250) * 1000)
+    crm.enqueue('call', short, environ=env, now=NOW)
+    crm.drain(environ=env, client=client(short), now=NOW)
+    title = crm.attio.create_person_note.call_args.kwargs['title']
+    assert 'Connected' not in title and '0m 03s' in title

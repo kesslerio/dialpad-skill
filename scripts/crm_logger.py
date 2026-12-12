@@ -179,12 +179,34 @@ def enqueue(kind, data, *, environ=None, now=None):
     return True
 
 
+# Dialpad reports call duration, total_duration and talk_time in
+# milliseconds (https://developers.dialpad.com/docs/call-events). Convert before
+# comparing against thresholds or rendering, so a 31 ms blip is never "Connected".
+CONNECTED_TALK_SECONDS = 30
+
+
+def ms_to_seconds(value):
+    try:
+        return max(0.0, float(value or 0) / 1000)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def human_duration(seconds):
+    seconds = int(round(seconds))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m {secs:02d}s"
+    return f"{minutes}m {secs:02d}s"
+
+
 def outcome(data):
     text = json.dumps([data.get('call_dispositions'), data.get('disposition'), data.get('result_code')]).lower()
     for pattern, label in [('bad number|wrong number', 'Bad Number'), ('not interested', 'Not Interested'), ('callback', 'Callback Scheduled'), ('no answer|no_answer|missed', 'No Answer'), ('voicemail', 'Left Voicemail'), ('busy', 'Busy'), ('connected|answered', 'Connected')]:
         if re.search(pattern, text):
             return label
-    if float(data.get('talk_time') or 0) > 30:
+    if ms_to_seconds(data.get('talk_time')) > CONNECTED_TALK_SECONDS:
         return 'Connected'
     if data.get('voicemail_link') or data.get('voicemail_recording_id') or data.get('voicemail_left'):
         return 'Left Voicemail'
@@ -315,8 +337,8 @@ def process(db, row, env, client, now, *, clock=None):
     if disposition:
         data['disposition'] = disposition
     label = outcome(data) if row['kind'] == 'call' else None
-    duration = int(float(data.get('duration') or 0))
-    title = f"SMS · {row['direction']}" if row['kind'] == 'sms' else f"Call · {row['direction']} · {duration // 60}m{duration % 60:02d}s · {label or 'Unknown'}"
+    duration = human_duration(ms_to_seconds(data.get('duration')))
+    title = f"SMS · {row['direction']}" if row['kind'] == 'sms' else f"Call · {row['direction']} · {duration} · {label or 'Unknown'}"
     body = f"Direction: {row['direction']}\nOur line: {row['line']}\n"
     if row['kind'] == 'sms':
         body += str(data.get('text') or data.get('message') or data.get('content') or '')[:1000]
@@ -324,7 +346,7 @@ def process(db, row, env, client, now, *, clock=None):
         summary = recap.get('summary') or {}
         summary = summary.get('content', '') if isinstance(summary, dict) else str(summary)
         clipped = transcript[:20000] + ('\n[transcript truncated]' if len(transcript) > 20000 else '')
-        body += f"Duration: {duration}s\nOutcome: {label or ''}\nDisposition: {disposition or ''}\nAI recap: {summary}\nTranscript:\n{clipped}\n"
+        body += f"Duration: {duration}\nOutcome: {label or ''}\nDisposition: {disposition or ''}\nAI recap: {summary}\nTranscript:\n{clipped}\n"
         body += '\n'.join(entry['url'] for entry in recording_section(data)['urls'])
     body += f"\nDialpad {row['kind']} id: {row['provider_id']}"
     activity_at = event_time(data, row['last_event_at'])
